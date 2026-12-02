@@ -68,6 +68,20 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;auto")
 
 logger = logging.getLogger(__name__)
 
+
+def _cv_path(path: str) -> str:
+    """Canonical str object for a path handed to cv2.VideoCapture.
+
+    OpenCV 4.11's Python binding takes a reference to the filename str on
+    every VideoCapture(<str>, ...) call and never drops it, so each *new*
+    str object passed in is leaked for the life of the process (~80-200
+    bytes). Passing the same object again only bumps its refcount. Interning
+    maps equal paths to one shared object, so repeated opens of a file
+    (hot-swap loads, signage rotations after a playlist reload, webcam
+    reconnects) cost nothing; growth is bounded by the number of distinct
+    paths ever opened."""
+    return sys.intern(path)
+
 # Default: recycle browser every 4 hours
 DEFAULT_RECYCLE_HOURS = 4
 
@@ -422,7 +436,10 @@ class WebcamGrabber(threading.Thread):
                 cap.release()
                 cap = None
         if cap is None:
-            cap = cv2.VideoCapture(device, backend)
+            # realpath() returns a new str on every reconnect attempt (every
+            # WEBCAM_RECONNECT_DELAY while unplugged) — canonicalize so
+            # OpenCV's per-call filename leak doesn't accumulate (_cv_path)
+            cap = cv2.VideoCapture(_cv_path(device), backend)
         if not cap.isOpened():
             cap.release()
             return None
@@ -505,6 +522,10 @@ class _VideoFile:
     def __init__(self, path: str, out_w: int, out_h: int):
         import cv2
         self._cv2 = cv2
+        # Every caller builds a fresh str (load commands decoded from shared
+        # memory, playlist JSON re-read on reload): canonicalize it, or each
+        # open leaks one str inside OpenCV — see _cv_path
+        path = _cv_path(path)
         self.path = path
         # Inert defaults so a failed open still leaves a usable (no-op)
         # object — read() returns None and the timing attributes exist
