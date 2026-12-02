@@ -82,10 +82,19 @@ def _build_video_settings(inst):
     }
 
 
+def _build_rtsp_settings(inst):
+    return {
+        "username": inst.rtsp_username or "",
+        "password": inst.rtsp_password or "",
+        "transport": inst.rtsp_transport or "tcp",
+    }
+
+
 def _start_worker(inst, settings=None):
     if not settings:
         settings = GlobalSettings.query.first()
     text_settings = _build_text_settings(inst) if inst.source_type == "text" else None
+    rtsp_settings = _build_rtsp_settings(inst) if inst.source_type == "rtsp" else None
     video_settings = _build_video_settings(inst) if inst.source_type == "video" else None
     signage_settings = None
     if inst.source_type == "signage":
@@ -119,6 +128,7 @@ def _start_worker(inst, settings=None):
         text_settings=text_settings,
         video_settings=video_settings,
         signage_settings=signage_settings,
+        rtsp_settings=rtsp_settings,
         preview_dir=current_app.config.get("PREVIEW_FOLDER"),
         preview_interval=current_app.config.get("PREVIEW_INTERVAL", 2.0),
     )
@@ -487,6 +497,43 @@ def _validate_instance_fields(data, source_type):
         from urllib.parse import urlsplit
         if urlsplit(str(data["source_value"]).strip()).scheme.lower() not in ("http", "https"):
             return "Webpage URL must start with http:// or https://"
+    if source_type == "rtsp":
+        return _normalize_rtsp_fields(data)
+    return None
+
+
+def _normalize_rtsp_fields(data):
+    """Validate RTSP fields in `data` and move any credentials typed into
+    the URL (rtsp://user:pass@host/...) into the username/password fields,
+    so the stored source_value never contains a password. Explicit
+    username/password fields win over ones embedded in the URL."""
+    from app.workers.rtsp_utils import is_rtsp_url, split_credentials, RTSP_TRANSPORTS
+    if "source_value" in data:
+        url = str(data.get("source_value") or "").strip()
+        if not url:
+            return "RTSP URL is required"
+        if not is_rtsp_url(url):
+            return "RTSP URL must start with rtsp:// or rtsps://"
+        clean, user, password = split_credentials(url)
+        data["source_value"] = clean
+        if user and not data.get("rtsp_username"):
+            data["rtsp_username"] = user
+        if password and not data.get("rtsp_password"):
+            data["rtsp_password"] = password
+    for field in ("rtsp_username", "rtsp_password"):
+        if field in data:
+            v = data[field]
+            if v is not None and not isinstance(v, str):
+                return f"{field} must be text"
+            if v and len(v) > 256:
+                return f"{field} is too long (max 256 characters)"
+    if "rtsp_username" in data:
+        data["rtsp_username"] = (data["rtsp_username"] or "").strip() or None
+    if "rtsp_transport" in data:
+        t = str(data["rtsp_transport"] or "tcp").lower()
+        if t not in RTSP_TRANSPORTS:
+            return "rtsp_transport must be tcp or udp"
+        data["rtsp_transport"] = t
     return None
 
 
@@ -500,6 +547,8 @@ def create_instance():
 
     if OutputInstance.query.filter_by(name=data["name"]).first():
         return jsonify({"error": "Name already exists"}), 409
+    if data.get("source_type") == "rtsp" and not str(data.get("source_value") or "").strip():
+        return jsonify({"error": "RTSP URL is required"}), 400
     err = _validate_instance_fields(data, data.get("source_type", "webpage"))
     if err:
         return jsonify({"error": err}), 400
@@ -518,6 +567,9 @@ def create_instance():
         video_loop=data.get("video_loop", False),
         video_hold=data.get("video_hold", "last"),
         video_autoplay=data.get("video_autoplay", False),
+        rtsp_username=data.get("rtsp_username") or None,
+        rtsp_password=data.get("rtsp_password") or None,
+        rtsp_transport=data.get("rtsp_transport", "tcp"),
         signage_duration=_parse_opt_float(data.get("signage_duration", 8.0), "signage_duration", 0.5),
         signage_crossfade=_parse_opt_float(data.get("signage_crossfade", 1.0), "signage_crossfade", 0.0, 30.0),
         width=data.get("width", 1920),
@@ -546,7 +598,13 @@ def update_instance(instance_id):
     data = request.get_json()
     if not data:
         return jsonify({"error": "JSON body required"}), 400
-    err = _validate_instance_fields(data, data.get("source_type", inst.source_type))
+    new_type = data.get("source_type", inst.source_type)
+    if (new_type == "rtsp" and inst.source_type != "rtsp"
+            and not str(data.get("source_value") or "").strip()):
+        # Switching to RTSP without a URL would keep the old webpage URL
+        # (or webcam path) and leave the worker retrying it forever
+        return jsonify({"error": "RTSP URL is required"}), 400
+    err = _validate_instance_fields(data, new_type)
     if err:
         return jsonify({"error": err}), 400
     was_running = manager.is_running(inst.id)
@@ -562,6 +620,7 @@ def update_instance(instance_id):
         "text_content", "text_font", "text_size", "text_color",
         "text_bg_color", "text_align",
         "video_loop", "video_hold", "video_autoplay",
+        "rtsp_username", "rtsp_transport",
         "signage_duration", "signage_crossfade",
         "width", "height", "capture_fps", "refresh_interval", "enabled",
     ]:
@@ -578,6 +637,21 @@ def update_instance(instance_id):
                     signage_dirty = True
                 elif field != "enabled":
                     needs_restart = True
+
+    # The API never sends the stored RTSP password back, so a blank/missing
+    # password on update means "keep the current one"; clearing it is an
+    # explicit flag
+    if data.get("rtsp_clear_password") or new_type != "rtsp":
+        # Also dropped when the instance stops being an RTSP source, so a
+        # camera password doesn't linger unseen in the database
+        new_pw = None
+    elif data.get("rtsp_password"):
+        new_pw = data["rtsp_password"]
+    else:
+        new_pw = inst.rtsp_password
+    if new_pw != inst.rtsp_password:
+        inst.rtsp_password = new_pw
+        needs_restart = True
 
     db.session.commit()
     log_event("INSTANCE_UPDATED", f"id={inst.id} name='{inst.name}'")
@@ -1948,6 +2022,38 @@ def signage_skip(ref):
 # =========================================================================
 # Webcams
 # =========================================================================
+
+@api.route("/rtsp/test", methods=["POST"])
+def test_rtsp():
+    """Try to connect to an RTSP stream with the given credentials, so the
+    form can tell "wrong password" apart from "wrong URL" before saving.
+
+    Body: {url, username, password, transport, instance_id?}. With
+    instance_id and no password, the instance's saved password is used —
+    the UI never has it, so this lets an existing instance be re-tested."""
+    from app.workers.rtsp_utils import (
+        is_rtsp_url, split_credentials, test_stream, RTSP_TRANSPORTS,
+    )
+    data = request.get_json(silent=True) or {}
+    url = str(data.get("url") or "").strip()
+    if not is_rtsp_url(url):
+        return jsonify({"ok": False, "error": "RTSP URL must start with rtsp:// or rtsps://"}), 400
+    clean, url_user, url_pw = split_credentials(url)
+    username = (data.get("username") or url_user or "").strip()
+    password = data.get("password") or url_pw or ""
+    if not password and data.get("instance_id") is not None:
+        try:
+            inst = db.session.get(OutputInstance, int(data["instance_id"]))
+        except (TypeError, ValueError):
+            inst = None
+        if inst is not None and inst.rtsp_password:
+            password = inst.rtsp_password
+    transport = str(data.get("transport") or "tcp").lower()
+    if transport not in RTSP_TRANSPORTS:
+        transport = "tcp"
+    result = test_stream(clean, username, password, transport)
+    return jsonify(result)
+
 
 @api.route("/webcams", methods=["GET"])
 def list_webcams():

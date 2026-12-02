@@ -350,6 +350,7 @@ class WorkerManager:
         text_settings: Optional[dict] = None,
         video_settings: Optional[dict] = None,
         signage_settings: Optional[dict] = None,
+        rtsp_settings: Optional[dict] = None,
         preview_dir: Optional[str] = None,
         preview_interval: float = 2.0,
     ) -> bool:
@@ -368,6 +369,7 @@ class WorkerManager:
                 text_settings=text_settings,
                 video_settings=video_settings,
                 signage_settings=signage_settings,
+                rtsp_settings=rtsp_settings,
                 preview_dir=preview_dir,
                 preview_interval=preview_interval,
             )
