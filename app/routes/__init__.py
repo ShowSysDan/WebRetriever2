@@ -547,6 +547,8 @@ def create_instance():
 
     if OutputInstance.query.filter_by(name=data["name"]).first():
         return jsonify({"error": "Name already exists"}), 409
+    if data.get("source_type") == "rtsp" and not str(data.get("source_value") or "").strip():
+        return jsonify({"error": "RTSP URL is required"}), 400
     err = _validate_instance_fields(data, data.get("source_type", "webpage"))
     if err:
         return jsonify({"error": err}), 400
@@ -596,7 +598,13 @@ def update_instance(instance_id):
     data = request.get_json()
     if not data:
         return jsonify({"error": "JSON body required"}), 400
-    err = _validate_instance_fields(data, data.get("source_type", inst.source_type))
+    new_type = data.get("source_type", inst.source_type)
+    if (new_type == "rtsp" and inst.source_type != "rtsp"
+            and not str(data.get("source_value") or "").strip()):
+        # Switching to RTSP without a URL would keep the old webpage URL
+        # (or webcam path) and leave the worker retrying it forever
+        return jsonify({"error": "RTSP URL is required"}), 400
+    err = _validate_instance_fields(data, new_type)
     if err:
         return jsonify({"error": err}), 400
     was_running = manager.is_running(inst.id)
@@ -633,7 +641,9 @@ def update_instance(instance_id):
     # The API never sends the stored RTSP password back, so a blank/missing
     # password on update means "keep the current one"; clearing it is an
     # explicit flag
-    if data.get("rtsp_clear_password"):
+    if data.get("rtsp_clear_password") or new_type != "rtsp":
+        # Also dropped when the instance stops being an RTSP source, so a
+        # camera password doesn't linger unseen in the database
         new_pw = None
     elif data.get("rtsp_password"):
         new_pw = data["rtsp_password"]

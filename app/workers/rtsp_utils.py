@@ -16,7 +16,6 @@ mistaken for URL syntax (FFmpeg decodes them before building the auth
 header).
 """
 
-import os
 import json
 import shutil
 import subprocess
@@ -169,28 +168,24 @@ def test_stream(url: str, username: str = "", password: str = "",
         import cv2
     except ImportError:
         return {"ok": False, "error": "Neither ffprobe nor OpenCV is available to test the stream"}
-    prev = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
-    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ffmpeg_capture_options(transport)
+    # The capture options env var is NOT set here: this runs in the
+    # multi-threaded API process, where changing process-wide env would race
+    # with thumbnail/upload captures and leak into workers spawned meanwhile.
+    # FFmpeg's default transport (UDP, falling back to TCP) is fine for a test.
+    cap = cv2.VideoCapture(auth_url, cv2.CAP_FFMPEG, [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(timeout * 1000),
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(timeout * 1000),
+    ])
     try:
-        cap = cv2.VideoCapture(auth_url, cv2.CAP_FFMPEG, [
-            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(timeout * 1000),
-            cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(timeout * 1000),
-        ])
-        try:
-            if not cap.isOpened():
-                return {"ok": False, "error": (
-                    "Could not open the stream — check the URL, credentials and "
-                    "network (install ffmpeg for a more specific error)")}
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                return {"ok": False, "error": "Connected, but no video frames arrived"}
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            return {"ok": True, "width": int(frame.shape[1]), "height": int(frame.shape[0]),
-                    "codec": None, "fps": round(fps, 2) if fps and fps < 1000 else None}
-        finally:
-            cap.release()
+        if not cap.isOpened():
+            return {"ok": False, "error": (
+                "Could not open the stream — check the URL, credentials and "
+                "network (install ffmpeg for a more specific error)")}
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return {"ok": False, "error": "Connected, but no video frames arrived"}
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        return {"ok": True, "width": int(frame.shape[1]), "height": int(frame.shape[0]),
+                "codec": None, "fps": round(fps, 2) if fps and fps < 1000 else None}
     finally:
-        if prev is None:
-            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-        else:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev
+        cap.release()

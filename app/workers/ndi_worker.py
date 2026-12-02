@@ -1140,6 +1140,10 @@ class NDIWorker:
                         src_h, src_w = bgr.shape[:2]
                         if src_h == self.height and src_w == self.width:
                             frame_buffer[:, :, :3] = bgr
+                            # Full-frame write covers the bars area — if the
+                            # stream later drops back to a smaller size the
+                            # bars must be re-blacked, not left stale
+                            fit_key = None
                         elif letterbox:
                             if fit_key != (src_h, src_w):
                                 # Stream size known/changed: fit inside the
