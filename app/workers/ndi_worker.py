@@ -548,6 +548,13 @@ class RtspGrabber(WebcamGrabber):
         self.username = username or ""
         self.password = password or ""
         self.transport = transport or "tcp"
+        from app.workers.rtsp_utils import build_auth_url
+        # Built ONCE and the same str object passed to every open: OpenCV's
+        # Python binding (4.11) keeps a reference to the filename string on
+        # each VideoCapture() call and never drops it, so a freshly built URL
+        # per reconnect attempt would leak ~80 bytes every retry while a
+        # camera is down. Reusing one object makes that a no-op.
+        self._auth_url = build_auth_url(url, self.username, self.password)
 
     @property
     def label(self) -> str:
@@ -556,14 +563,19 @@ class RtspGrabber(WebcamGrabber):
 
     def _open(self):
         import cv2
-        from app.workers.rtsp_utils import build_auth_url, ffmpeg_capture_options
+        from app.workers.rtsp_utils import ffmpeg_capture_options
 
         # Read by OpenCV when the capture opens. This worker is its own
         # process with a single capture, so setting it here can't leak
         # into another instance's stream.
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ffmpeg_capture_options(self.transport)
+        # Only write it when it differs: glibc's setenv never frees the value
+        # it replaces, so rewriting it on every reconnect attempt leaks ~80
+        # bytes per retry while a camera is down
+        opts = ffmpeg_capture_options(self.transport)
+        if os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") != opts:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = opts
         cap = cv2.VideoCapture(
-            build_auth_url(self.device, self.username, self.password),
+            self._auth_url,
             cv2.CAP_FFMPEG,
             [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_OPEN_TIMEOUT_MS,
              cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_READ_TIMEOUT_MS],
