@@ -163,6 +163,14 @@ class OutputInstance(db.Model):
     video_hold = db.Column(db.String(8), nullable=True, default="last")   # "last" | "first" frame while stopped
     video_autoplay = db.Column(db.Boolean, nullable=True, default=False)  # start playing when instance starts
 
+    # RTSP source settings. source_value holds the URL *without* credentials;
+    # they live here so the password is never echoed by the API, logged, or
+    # shown in the UI (to_dict exposes only whether one is set). Nullable for
+    # ADD COLUMN auto-migration — NULL = no auth / TCP.
+    rtsp_username = db.Column(db.String(256), nullable=True)
+    rtsp_password = db.Column(db.String(256), nullable=True)
+    rtsp_transport = db.Column(db.String(8), nullable=True, default="tcp")  # "tcp" | "udp"
+
     # Resolution
     width = db.Column(db.Integer, nullable=False, default=1920)
     height = db.Column(db.Integer, nullable=False, default=1080)
@@ -201,6 +209,9 @@ class OutputInstance(db.Model):
             "video_loop": bool(self.video_loop),
             "video_hold": self.video_hold or "last",
             "video_autoplay": bool(self.video_autoplay),
+            "rtsp_username": self.rtsp_username or "",
+            "rtsp_password_set": bool(self.rtsp_password),
+            "rtsp_transport": self.rtsp_transport or "tcp",
             "width": self.width,
             "height": self.height,
             "capture_fps": self.capture_fps,

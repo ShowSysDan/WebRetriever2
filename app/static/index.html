@@ -1166,7 +1166,7 @@ function renderHeader() {
   return h('div',{className:'header'},
     h('div',{className:'header-left'},
       h('div',{className:'logo'},'⬡ Web',h('span',null,'Retriever V2')),
-      h('span',{className:'version'},'v1.10.2'),
+      h('span',{className:'version'},'v1.11.0'),
       h('div',{className:`status-pill ${run?'':'stopped'}`}, run?`● ${run} LIVE`:'○ STOPPED'),
       rxKnown ? h('div',{className:'status-pill rx',
         style:{cursor:'pointer'},
@@ -1248,6 +1248,7 @@ function renderInstanceCard(inst) {
     image: 'IMG · '+(inst.media_file ? inst.media_file.original_name : (inst.source_value||'—')),
     text:'📝 '+(inst.text_content||'—').substring(0,30),
     webcam:'📷 '+((inst.source_value||'—').split('/').pop()),
+    rtsp:'📡 '+(inst.source_value||'—').replace(/^rtsps?:\/\//i,'')+(inst.rtsp_username?' 🔒':''),
     video:'VID · '+(inst.media_file ? inst.media_file.original_name : '—')+(inst.video_loop?' ⟳':''),
     signage:`📺 Playlist · ${inst.signage_item_count||0} item${inst.signage_item_count===1?'':'s'}`,
   }[inst.source_type]||inst.source_value;
@@ -2479,6 +2480,7 @@ function renderModal() {
     h('option',{value:'image'},'Image'),
     h('option',{value:'text'},'Text'),
     h('option',{value:'webcam'},'Webcam'),
+    h('option',{value:'rtsp'},'RTSP Stream (IP camera)'),
     h('option',{value:'video'},'Video File'),
     h('option',{value:'signage'},'Signage Playlist'),
   );
@@ -2637,13 +2639,71 @@ function renderModal() {
     }
   }
 
+  // RTSP source settings. The saved password is never sent to the browser —
+  // a blank password field means "keep the saved one"
+  const rtspUrlInput = h('input',{type:'text',value:inst.source_type==='rtsp'?field('source_value',''):'',
+    placeholder:'rtsp://192.168.1.50:554/stream1',autocomplete:'off',spellcheck:false});
+  const rtspUserInput = h('input',{type:'text',value:field('rtsp_username',''),placeholder:'(none)',autocomplete:'off'});
+  const pwSaved = isEdit && inst.rtsp_password_set;
+  const rtspPassInput = h('input',{type:'password',value:'',autocomplete:'new-password',
+    placeholder: pwSaved ? '•••••• (saved)' : '(none)'});
+  const rtspClearPw = h('input',{type:'checkbox',style:{width:'auto'}});
+  rtspClearPw.addEventListener('change',()=>{ rtspPassInput.disabled = rtspClearPw.checked; });
+  const rtspTransportSel = h('select',null,
+    h('option',{value:'tcp'},'TCP'),
+    h('option',{value:'udp'},'UDP'),
+  );
+  rtspTransportSel.value = field('rtsp_transport','tcp');
+  const rtspTestResult = h('div',{className:'form-hint'},'');
+  const rtspTestBtn = h('button',{className:'sm',type:'button',onClick:async()=>{
+    rtspTestBtn.disabled = true;
+    rtspTestResult.style.color = '';
+    rtspTestResult.textContent = 'Connecting…';
+    let r;
+    try {
+      r = await api('/rtsp/test',{method:'POST',body:{
+        url: rtspUrlInput.value.trim(),
+        username: rtspUserInput.value.trim(),
+        password: rtspClearPw.checked ? '' : rtspPassInput.value,
+        transport: rtspTransportSel.value,
+        // lets the server fall back to the saved password when the field is blank
+        instance_id: (isEdit && !rtspClearPw.checked) ? inst.id : null,
+      }});
+    } catch(e) { r = {ok:false,error:'Request failed'}; }
+    rtspTestBtn.disabled = false;
+    if(r.ok) {
+      rtspTestResult.style.color = 'var(--accent)';
+      rtspTestResult.textContent = `✓ Connected — ${r.width}×${r.height}`+
+        (r.codec?` ${String(r.codec).toUpperCase()}`:'')+(r.fps?` @ ${r.fps}fps`:'');
+    } else {
+      rtspTestResult.style.color = 'var(--danger)';
+      rtspTestResult.textContent = '✗ '+(r.error||'Could not connect');
+    }
+  }},'Test Connection');
+  const rtspSection = h('div',{className:'text-settings',id:'rtsp-settings'},
+    h('div',{className:'form-group'},h('label',null,'RTSP URL'),rtspUrlInput,
+      h('div',{className:'form-hint'},'Credentials typed into the URL (rtsp://user:pass@host/…) are moved into the fields below on save')),
+    h('div',{className:'form-row'},
+      h('div',{className:'form-group'},h('label',null,'Username'),rtspUserInput),
+      h('div',{className:'form-group'},h('label',null,'Password'),rtspPassInput),
+      h('div',{className:'form-group'},h('label',null,'Transport'),rtspTransportSel),
+    ),
+    pwSaved ? h('div',{className:'form-group'},
+      h('label',{style:{display:'flex',alignItems:'center',gap:'8px',textTransform:'none',fontSize:'13px',color:'var(--text)'}},
+        rtspClearPw,'Clear saved password'),
+      h('div',{className:'form-hint'},'A password is saved — leave the field blank to keep it, or type a new one to replace it')) : null,
+    h('div',{className:'form-group'},rtspTestBtn,rtspTestResult,
+      h('div',{className:'form-hint'},'Basic and Digest authentication are negotiated automatically. TCP transport is the reliable default; UDP can shave latency on a clean LAN. The stream is letterboxed to the output size and reconnects on its own if the camera drops.')),
+  );
+
   function updateVisibility() {
     const st = sourceTypeSelect.value;
     textSection.style.display = st==='text'?'block':'none';
     mediaPicker.style.display = st==='image'?'block':'none';
     videoSection.style.display = st==='video'?'block':'none';
     signageSection.style.display = st==='signage'?'block':'none';
-    sourceGroup.style.display = (st==='webcam'||st==='video'||st==='signage')?'none':'block';
+    sourceGroup.style.display = (st==='webcam'||st==='rtsp'||st==='video'||st==='signage')?'none':'block';
+    rtspSection.style.display = st==='rtsp'?'block':'none';
     webcamSection.style.display = st==='webcam'?'block':'none';
     if(st==='webcam') loadWebcams();
   }
@@ -2654,7 +2714,9 @@ function renderModal() {
     const data = {
       name: nameInput.value,
       source_type: st,
-      source_value: (st==='webcam') ? webcamSelect.value : ((st==='video'||st==='signage') ? '' : sourceInput.value),
+      source_value: (st==='webcam') ? webcamSelect.value
+        : (st==='rtsp') ? rtspUrlInput.value.trim()
+        : ((st==='video'||st==='signage') ? '' : sourceInput.value),
       media_file_id: (st==='image'||st==='video') ? selectedMediaId : null,
       signage_duration: parseFloat(sgDurInput.value)||8,
       signage_crossfade: sgFadeInput.value==='' ? 1 : Math.max(0, parseFloat(sgFadeInput.value)||0),
@@ -2672,6 +2734,12 @@ function renderModal() {
       text_bg_color: textBg.value,
       text_align: textAlign.value,
     };
+    if(st==='rtsp') {
+      data.rtsp_username = rtspUserInput.value.trim();
+      data.rtsp_transport = rtspTransportSel.value;
+      if(rtspClearPw.checked) data.rtsp_clear_password = true;
+      else if(rtspPassInput.value) data.rtsp_password = rtspPassInput.value;
+    }
     saveInstance(data, isEdit?inst.id:null);
   }
 
@@ -2684,6 +2752,7 @@ function renderModal() {
       h('div',{className:'form-group'},h('label',null,'Source Type'),sourceTypeSelect),
       sourceGroup,
       webcamSection,
+      rtspSection,
       mediaPicker,
       videoSection,
       signageSection,
