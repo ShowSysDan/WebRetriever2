@@ -1,17 +1,18 @@
 # NDI Streamer
 
-[![Version](https://img.shields.io/badge/version-1.10.2-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-1.11.0-blue.svg)]()
 [![Python](https://img.shields.io/badge/python-3.10+-green.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-gray.svg)]()
 
-A self-hosted Flask application that captures webpages, images, or text via headless Chromium — plus webcams, video files, and signage playlists decoded and composited natively, with no browser involved — and outputs them as NDI video streams on your network.
+A self-hosted Flask application that captures webpages, images, or text via headless Chromium — plus webcams, RTSP IP-camera streams, video files, and signage playlists decoded and composited natively, with no browser involved — and outputs them as NDI video streams on your network.
 
 ---
 
 ## Features
 
 - **Multiple NDI output instances** — each with its own stream name, resolution, and capture rate
-- **Six source types** — webpage URL, uploaded image, custom styled text, a connected webcam, an uploaded video file, or a scheduled signage playlist
+- **Seven source types** — webpage URL, uploaded image, custom styled text, a connected webcam, an RTSP stream (IP camera / encoder), an uploaded video file, or a scheduled signage playlist
+- **RTSP to NDI** — pull any RTSP/RTSPS stream (IP cameras, encoders, NVRs) and re-publish it as NDI, with username/password auth (Basic and Digest), TCP or UDP transport, letterboxing to the output size, and automatic reconnect; a **Test Connection** button tells a wrong password apart from a wrong URL before you save. See [RTSP Sources](#rtsp-sources)
 - **Digital signage playlists** — turn an output into a signage player: stills and videos play in order with real crossfade transitions (for videos the fade starts before the file ends), all rendered in the worker and streamed as one rock-steady NDI source
 - **Content scheduling** — per item or per group: go-live date/time, expiry date/time, and a daily time-of-day window (e.g. breakfast menu 07:00–11:00, overnight loop 22:00–06:00); out-of-window content is skipped automatically and the playlist updates live, no restarts
 - **Content groups** — bundle items (e.g. 10 uploaded slides) into one unit that is ordered, scheduled, transitioned, and deleted together
@@ -54,12 +55,13 @@ A self-hosted Flask application that captures webpages, images, or text via head
 11. [Syslog Configuration](#syslog-configuration)
 12. [Architecture](#architecture)
 13. [24/7 Production Reliability](#247-production-reliability)
-14. [Digital Signage](#digital-signage)
-15. [API Reference](#api-reference)
-16. [Performance Notes](#performance-notes)
-17. [Versioning](#versioning)
-18. [Development](#development)
-19. [Troubleshooting](#troubleshooting)
+14. [RTSP Sources](#rtsp-sources)
+15. [Digital Signage](#digital-signage)
+16. [API Reference](#api-reference)
+17. [Performance Notes](#performance-notes)
+18. [Versioning](#versioning)
+19. [Development](#development)
+20. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -987,7 +989,7 @@ Apr  9 15:01:44 prod-server ndi-streamer: [WARNING] ndi_streamer.events - [INSTA
         │              │          ← one separate process per instance
  ┌──────▼──────┐ ┌─────▼───────────────────┐
  │ Browser     │ │ Native worker           │
- │ worker      │ │ (webcam / video /       │
+ │ worker      │ │ (webcam / RTSP / video /│
  │ (webpage /  │ │  signage)               │
  │ image/text) │ │                         │
  │ Playwright +│ │ OpenCV/FFmpeg decode,   │
@@ -1006,7 +1008,7 @@ Apr  9 15:01:44 prod-server ndi-streamer: [WARNING] ndi_streamer.events - [INSTA
 - Each instance runs in an isolated **process** (not thread) — a crash in one does not affect others
 - The **watchdog thread** monitors processes every 5 seconds and auto-restarts any that crash or hang; it is self-healing (see [Output Isolation & Watchdog Self-Healing](#output-isolation--watchdog-self-healing))
 - **Browser workers** (webpage, image, text) render in headless Chromium and capture JPEG screenshots at the **instance capture FPS**; NDI sends at the **global output FPS** by duplicating frames
-- **Native workers** never launch a browser: webcams are grabbed via V4L2/OpenCV, and video files and signage playlists are decoded with OpenCV/FFmpeg. Signage stills and video frames are letterboxed onto in-memory canvases, and crossfades are alpha-blended per output frame (`cv2.addWeighted`) straight into the NDI frame buffer — frame timing is set by the worker, not a browser compositor
+- **Native workers** never launch a browser: webcams are grabbed via V4L2/OpenCV, RTSP streams are pulled by OpenCV's FFmpeg backend, and video files and signage playlists are decoded with OpenCV/FFmpeg. Signage stills and video frames are letterboxed onto in-memory canvases, and crossfades are alpha-blended per output frame (`cv2.addWeighted`) straight into the NDI frame buffer — frame timing is set by the worker, not a browser compositor
 - Signage playlists can therefore only contain stills and video files, not live webpages
 - **Auto-refresh** and **browser recycling** apply to browser workers only
 
@@ -1166,6 +1168,77 @@ if unhealthy:
 print(f'OK: {len([d for d in data if d.get(\"running\")])} instances healthy')
 "
 ```
+
+---
+
+## RTSP Sources
+
+An **RTSP Stream** instance pulls a live stream from an IP camera, encoder
+or NVR and publishes it as an NDI source — no browser involved. Choose
+*RTSP Stream (IP camera)* as the source type and fill in:
+
+| Field | Notes |
+|-------|-------|
+| **RTSP URL** | `rtsp://host[:port]/path` (or `rtsps://` for TLS). Port defaults to 554. The path is camera-specific — e.g. Hikvision `/Streaming/Channels/101`, Dahua `/cam/realmonitor?channel=1&subtype=0`, Axis `/axis-media/media.amp`, many others `/stream1` |
+| **Username / Password** | Leave blank for cameras without auth |
+| **Transport** | **TCP** (default) is reliable through firewalls/NAT and never shows smeared frames from lost packets; **UDP** has slightly lower latency on a clean LAN |
+
+**Test Connection** opens the stream once from the server and reports the
+resolution, codec and frame rate — or why it failed: *Authentication
+failed (401)*, *Stream not found (404)*, *Connection refused*, *Timed
+out*, etc. (The specific reasons need `ffprobe`, which ships with
+`ffmpeg`; without it the test can only say whether the stream opened.)
+
+### Authentication
+
+- **Basic and Digest** auth are both supported — FFmpeg answers whichever
+  challenge the camera sends, so there is nothing to choose.
+- **Special characters** in passwords (`@ : / # ? %` …) are fine: the
+  credentials are percent-encoded when the stream is opened.
+- **Credentials are stored separately from the URL.** If you paste
+  `rtsp://user:pass@host/…`, the username and password are moved into
+  their own fields on save. The password is kept in the database and
+  passed to the worker process only; the API never returns it (it reports
+  `rtsp_password_set: true/false`), and log lines show the URL without
+  credentials. Note it is stored in plain text in the database, like the
+  rest of the configuration — protect the database file (and use a
+  view-only camera account) accordingly.
+- When editing an instance, a blank password field keeps the saved
+  password; tick **Clear saved password** to remove it.
+
+### Behaviour
+
+- Frames are read on a background thread and the latest one is sampled at
+  the instance's capture FPS, then sent at the global output FPS — the NDI
+  output stays steady however the network jitters.
+- The stream is **letterboxed** into the output resolution (a 4:3 camera
+  on a 1920×1080 output gets black side bars) rather than stretched. Set
+  the instance's width/height to the camera's resolution to pass it
+  through 1:1.
+- If the camera drops off the network, reads time out after 5 s and the
+  stream is reopened with backoff (2 s, doubling to 30 s), while the last
+  good frame keeps going out over NDI.
+- Use the camera's **H.264** stream where you have the choice; H.265 also
+  works but costs noticeably more CPU to decode. A camera's sub-stream is
+  a good fit for small outputs.
+
+### API
+
+`POST /api/instances` / `PUT /api/instances/:id` take these fields for
+`source_type: "rtsp"`:
+
+| Field | Description |
+|-------|-------------|
+| `source_value` | RTSP URL (credentials in it are split out into the fields below) |
+| `rtsp_username` | Username, or empty for none |
+| `rtsp_password` | Password. On `PUT`, omitted or empty keeps the saved one |
+| `rtsp_clear_password` | `true` on `PUT` removes the saved password |
+| `rtsp_transport` | `tcp` (default) or `udp` |
+
+`POST /api/rtsp/test` with `{url, username, password, transport}` runs the
+connection test and returns `{ok: true, width, height, codec, fps}` or
+`{ok: false, error}`. Add `instance_id` to test with that instance's saved
+password when `password` is blank.
 
 ---
 
@@ -1351,6 +1424,12 @@ id, uid, or original filename.
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/webcams` | Detect connected V4L2 capture devices (Linux) |
+
+### RTSP
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/api/rtsp/test` | Try to open an RTSP stream with the given credentials; returns resolution/codec or the reason it failed. See [RTSP Sources](#rtsp-sources) |
 
 ### Video Playback Control
 
@@ -1566,6 +1645,20 @@ This project follows [Semantic Versioning](https://semver.org/):
 Current version is tracked in the `VERSION` file at the project root.
 
 ### Changelog
+
+#### 1.11.0
+
+**RTSP to NDI.** New *RTSP Stream* source type: pulls an RTSP/RTSPS
+stream from an IP camera, encoder or NVR and publishes it as NDI. Supports
+username/password authentication (Basic and Digest, special characters
+allowed), TCP or UDP transport, letterboxing, and automatic reconnect with
+backoff. The instance form has a **Test Connection** button that reports
+the stream's resolution/codec or a specific failure (401, 404, refused,
+timeout). Credentials are stored apart from the URL and never returned by
+the API or written to logs. Three nullable columns
+(`rtsp_username`, `rtsp_password`, `rtsp_transport`) are added to
+`output_instances` automatically at startup. See
+[RTSP Sources](#rtsp-sources).
 
 #### 1.10.2
 

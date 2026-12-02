@@ -4,6 +4,8 @@ NDI Output Worker
 Each instance runs in its own process:
   1. Launches headless Playwright browser (webpage/image/text sources)
      — or opens a V4L2 webcam via OpenCV (webcam source, no browser at all)
+     — or pulls an RTSP stream from an IP camera/encoder via OpenCV/FFmpeg
+       (rtsp source; Basic/Digest auth, TCP or UDP transport, auto-reconnect)
      — or decodes an uploaded video file via OpenCV/FFmpeg (video source,
        with play/stop/load control over shared mp.Values from the API
        process; `load` hot-swaps to a different file without restarting
@@ -79,6 +81,15 @@ WEBCAM_MAX_READ_FAILURES = 5
 
 # Seconds between reopen attempts when the camera is unavailable
 WEBCAM_RECONNECT_DELAY = 2.0
+
+# RTSP: open/read timeouts (ms) so a camera that vanishes from the network
+# fails fast instead of blocking the grabber; reconnect backs off from
+# RTSP_RECONNECT_DELAY to RTSP_RECONNECT_DELAY_MAX seconds
+RTSP_OPEN_TIMEOUT_MS = 10000
+RTSP_READ_TIMEOUT_MS = 5000
+RTSP_MAX_READ_FAILURES = 2
+RTSP_RECONNECT_DELAY = 2.0
+RTSP_RECONNECT_DELAY_MAX = 30.0
 
 # Video playback commands (shared mp.Value between API process and worker)
 VIDEO_CMD_NONE = 0
@@ -368,6 +379,14 @@ class _SignageLayer:
 
 
 class WebcamGrabber(threading.Thread):
+    # Overridden by RtspGrabber: label used in log lines, read failures
+    # tolerated before reopening, and the reconnect backoff range
+    kind = "Webcam"
+    thread_name = "webcam-grabber"
+    max_read_failures = WEBCAM_MAX_READ_FAILURES
+    reconnect_delay = WEBCAM_RECONNECT_DELAY
+    reconnect_delay_max = WEBCAM_RECONNECT_DELAY
+
     """Reads frames from a V4L2 device on a background thread.
 
     cap.read() blocks at the camera's native frame rate, so it runs on its
@@ -387,7 +406,7 @@ class WebcamGrabber(threading.Thread):
     """
 
     def __init__(self, device: str, width: int, height: int, fps: int):
-        super().__init__(daemon=True, name="webcam-grabber")
+        super().__init__(daemon=True, name=self.thread_name)
         self.device = device
         self.width = width
         self.height = height
@@ -446,31 +465,45 @@ class WebcamGrabber(threading.Thread):
         )
         return cap
 
+    @property
+    def label(self) -> str:
+        """Source identity for log lines (RtspGrabber strips credentials)."""
+        return str(self.device)
+
     def run(self):
         cap = None
         failures = 0
+        delay = self.reconnect_delay
         try:
             while not self._stop_event.is_set():
                 if cap is None:
-                    cap = self._open()
+                    try:
+                        cap = self._open()
+                    except Exception as e:
+                        logger.warning(f"{self.kind} open error: {self.label}: {e}")
+                        cap = None
                     if cap is None:
                         self.connected = False
                         logger.warning(
-                            f"Webcam unavailable: {self.device}, retrying in "
-                            f"{WEBCAM_RECONNECT_DELAY}s"
+                            f"{self.kind} unavailable: {self.label}, retrying in "
+                            f"{delay:.0f}s"
                         )
-                        if self._stop_event.wait(WEBCAM_RECONNECT_DELAY):
+                        if self._stop_event.wait(delay):
                             break
+                        # Back off (RTSP) so a camera that's down for hours
+                        # isn't hammered with — and the log with — retries
+                        delay = min(delay * 2, self.reconnect_delay_max)
                         continue
                     self.connected = True
                     failures = 0
+                    delay = self.reconnect_delay
 
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     failures += 1
-                    if failures >= WEBCAM_MAX_READ_FAILURES:
+                    if failures >= self.max_read_failures:
                         logger.warning(
-                            f"Webcam read failing ({failures}x), reopening: {self.device}"
+                            f"{self.kind} read failing ({failures}x), reopening: {self.label}"
                         )
                         cap.release()
                         cap = None
@@ -487,6 +520,66 @@ class WebcamGrabber(threading.Thread):
 
     def stop(self):
         self._stop_event.set()
+
+
+class RtspGrabber(WebcamGrabber):
+    """Pulls frames from an RTSP camera/encoder via OpenCV's FFmpeg backend.
+
+    Same latest-frame-wins threading model as the webcam grabber, so the
+    send loop keeps its own output timing however the network jitters.
+    Credentials are injected into the URL only here, at open time — see
+    rtsp_utils for why they're kept out of the stored URL.
+
+    Read timeout bounds every cap.read(): a camera that drops off the
+    network makes reads fail within RTSP_READ_TIMEOUT_MS instead of
+    blocking forever, and the stream is reopened (with backoff) while the
+    last good frame keeps going out over NDI.
+    """
+
+    kind = "RTSP"
+    thread_name = "rtsp-grabber"
+    max_read_failures = RTSP_MAX_READ_FAILURES
+    reconnect_delay = RTSP_RECONNECT_DELAY
+    reconnect_delay_max = RTSP_RECONNECT_DELAY_MAX
+
+    def __init__(self, url: str, width: int, height: int, fps: int,
+                 username: str = "", password: str = "", transport: str = "tcp"):
+        super().__init__(url, width, height, fps)
+        self.username = username or ""
+        self.password = password or ""
+        self.transport = transport or "tcp"
+
+    @property
+    def label(self) -> str:
+        from app.workers.rtsp_utils import redact_url
+        return redact_url(self.device)
+
+    def _open(self):
+        import cv2
+        from app.workers.rtsp_utils import build_auth_url, ffmpeg_capture_options
+
+        # Read by OpenCV when the capture opens. This worker is its own
+        # process with a single capture, so setting it here can't leak
+        # into another instance's stream.
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ffmpeg_capture_options(self.transport)
+        cap = cv2.VideoCapture(
+            build_auth_url(self.device, self.username, self.password),
+            cv2.CAP_FFMPEG,
+            [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_OPEN_TIMEOUT_MS,
+             cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_READ_TIMEOUT_MS],
+        )
+        if not cap.isOpened():
+            cap.release()
+            return None
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        logger.info(
+            f"RTSP opened: {self.label} ({self.transport.upper()}"
+            f"{', authenticated' if self.username else ''}) — "
+            f"{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+            f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} @ "
+            f"{cap.get(cv2.CAP_PROP_FPS):.0f}fps"
+        )
+        return cap
 
 
 class _VideoFile:
@@ -598,6 +691,7 @@ class NDIWorker:
         text_settings: Optional[dict] = None,
         video_settings: Optional[dict] = None,
         signage_settings: Optional[dict] = None,
+        rtsp_settings: Optional[dict] = None,
         heartbeat: Optional[mp.Value] = None,
         video_cmd: Optional[mp.Value] = None,
         video_state: Optional[mp.Value] = None,
@@ -623,6 +717,7 @@ class NDIWorker:
         self.text_settings = text_settings or {}
         self.video_settings = video_settings or {}
         self.signage_settings = signage_settings or {}
+        self.rtsp_settings = rtsp_settings or {}  # username/password/transport
         self._stop_event = mp.Event()
         self._heartbeat = heartbeat  # shared with parent process
         self._video_cmd = video_cmd  # play/stop/load commands from the API process
@@ -982,7 +1077,10 @@ class NDIWorker:
     # ------------------------------------------------------------------
 
     def _run_webcam_loop(self, frame_buffer, ndi=None, ndi_send=None, video_frame=None):
-        """Capture from a V4L2 webcam and send to NDI (no browser involved).
+        """Capture from a V4L2 webcam — or an RTSP stream — and send to NDI
+        (no browser involved). Both are live sources with a grabber thread,
+        so they share this loop; RTSP frames are letterboxed rather than
+        stretched since network cameras come in any aspect ratio.
 
         Pass ndi=None to run in dummy mode (preview thumbnails only).
 
@@ -993,10 +1091,23 @@ class NDIWorker:
         """
         import cv2
 
-        grabber = WebcamGrabber(
-            self.source_value, self.width, self.height, self.capture_fps
-        )
+        if self.source_type == "rtsp":
+            rs = self.rtsp_settings
+            grabber = RtspGrabber(
+                self.source_value, self.width, self.height, self.capture_fps,
+                username=rs.get("username", ""), password=rs.get("password", ""),
+                transport=rs.get("transport", "tcp"),
+            )
+            # Network cameras come in every aspect ratio (4:3, 16:9, 9:16
+            # corridor mode...) — letterbox instead of stretching
+            letterbox = True
+        else:
+            grabber = WebcamGrabber(
+                self.source_value, self.width, self.height, self.capture_fps
+            )
+            letterbox = False
         grabber.start()
+        fit_key = None  # source (h, w) the letterbox geometry was built for
 
         capture_interval = 1.0 / self.capture_fps
         output_interval = 1.0 / self.output_fps
@@ -1007,7 +1118,7 @@ class NDIWorker:
         resize_buf = None  # allocated once, only if the camera mode differs
 
         logger.info(
-            f"Webcam worker started: {self.ndi_name} | device={self.source_value} | "
+            f"{grabber.kind} worker started: {self.ndi_name} | source={grabber.label} | "
             f"{self.width}x{self.height} | "
             f"capture={self.capture_fps}fps, output={self.output_fps}fps"
         )
@@ -1026,7 +1137,26 @@ class NDIWorker:
                     # the reference outside the lock is safe.
                     if bgr is not None and seq != last_seq:
                         last_seq = seq
-                        if bgr.shape[0] != self.height or bgr.shape[1] != self.width:
+                        src_h, src_w = bgr.shape[:2]
+                        if src_h == self.height and src_w == self.width:
+                            frame_buffer[:, :, :3] = bgr
+                        elif letterbox:
+                            if fit_key != (src_h, src_w):
+                                # Stream size known/changed: fit inside the
+                                # output, centered on black (computed once)
+                                fit_key = (src_h, src_w)
+                                scale = min(self.width / src_w, self.height / src_h)
+                                fit_w = max(1, min(self.width, round(src_w * scale)))
+                                fit_h = max(1, min(self.height, round(src_h * scale)))
+                                off_x = (self.width - fit_w) // 2
+                                off_y = (self.height - fit_h) // 2
+                                resize_buf = np.empty((fit_h, fit_w, 3), dtype=np.uint8)
+                                frame_buffer[:, :, :3] = 0
+                            cv2.resize(bgr, (fit_w, fit_h), dst=resize_buf,
+                                       interpolation=cv2.INTER_AREA
+                                       if fit_w < src_w else cv2.INTER_LINEAR)
+                            frame_buffer[off_y:off_y + fit_h, off_x:off_x + fit_w, :3] = resize_buf
+                        else:
                             # Camera negotiated a different mode than requested;
                             # resize into a reused buffer to avoid per-frame allocation
                             if resize_buf is None:
@@ -1034,8 +1164,7 @@ class NDIWorker:
                                     (self.height, self.width, 3), dtype=np.uint8
                                 )
                             cv2.resize(bgr, (self.width, self.height), dst=resize_buf)
-                            bgr = resize_buf
-                        frame_buffer[:, :, :3] = bgr
+                            frame_buffer[:, :, :3] = resize_buf
                         frame_ready = True
                         last_capture_time = frame_start
                         pv_interval, pv_hd = self._preview_params(frame_start)
@@ -1068,7 +1197,7 @@ class NDIWorker:
             )
         except ImportError:
             logger.error(
-                "opencv-python-headless not installed — webcam source "
+                f"opencv-python-headless not installed — {self.source_type} source "
                 f"'{self.ndi_name}' cannot run. Install it and restart."
             )
             self._idle_until_stopped()
@@ -1792,8 +1921,8 @@ class NDIWorker:
         video_frame.frame_rate_N = self.output_fps * 1000
         video_frame.frame_rate_D = 1000
 
-        # --- Webcam source: capture via V4L2/OpenCV, no browser ---
-        if self.source_type == "webcam":
+        # --- Webcam / RTSP source: capture via OpenCV, no browser ---
+        if self.source_type in ("webcam", "rtsp"):
             try:
                 self._run_webcam_source(
                     frame_buffer, ndi=ndi, ndi_send=ndi_send, video_frame=video_frame
@@ -1908,7 +2037,7 @@ class NDIWorker:
 
         frame_buffer = self._alloc_frame_buffer()
 
-        if self.source_type == "webcam":
+        if self.source_type in ("webcam", "rtsp"):
             self._run_webcam_source(frame_buffer)
             return
 
