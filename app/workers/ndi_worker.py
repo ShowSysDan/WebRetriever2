@@ -162,6 +162,22 @@ TALLY_PROGRAM = 1  # bit flags in the shared tally value
 TALLY_PREVIEW = 2
 
 
+def _mkstemp_in(directory: str, suffix: str):
+    """tempfile.mkstemp in `directory`, recreating it if it has vanished.
+
+    The preview and signage-status folders default to /dev/shm, which can
+    be emptied under a running service — notably systemd-logind's
+    RemoveIPC=yes (the default) deletes a regular user's /dev/shm files
+    when that user's last login session ends. Without this, every later
+    write fails until a restart recreates the folder."""
+    try:
+        return tempfile.mkstemp(suffix=suffix, dir=directory)
+    except FileNotFoundError:
+        os.makedirs(directory, exist_ok=True)
+        logger.info(f"Recreated missing folder {directory}")
+        return tempfile.mkstemp(suffix=suffix, dir=directory)
+
+
 def _load_signage_playlist(path):
     """Read the playlist JSON the API writes for this instance.
 
@@ -1091,7 +1107,7 @@ class NDIWorker:
             img = img.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
             # Atomic write: temp file then replace
             dest = os.path.join(self._preview_dir, f"{self.instance_id}.jpg")
-            fd, tmp = tempfile.mkstemp(suffix=".jpg", dir=self._preview_dir)
+            fd, tmp = _mkstemp_in(self._preview_dir, ".jpg")
             try:
                 with os.fdopen(fd, "wb") as f:
                     img.save(f, "JPEG", quality=70 if hd else 60)
@@ -1516,7 +1532,7 @@ class NDIWorker:
 
         try:
             state_dir = os.path.dirname(path)
-            fd, tmp = tempfile.mkstemp(suffix=".json", dir=state_dir)
+            fd, tmp = _mkstemp_in(state_dir, ".json")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump({
