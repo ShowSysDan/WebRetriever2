@@ -480,6 +480,12 @@ Preview JPEGs and the signage now-playing status are rewritten constantly,
 so they default to tmpfs (`/dev/shm`) where it exists and fall back to the
 app folder elsewhere (e.g. Windows).
 
+If the service runs as a regular login user, systemd-logind's default
+`RemoveIPC=yes` empties that user's `/dev/shm` files when their last login
+session (e.g. SSH) ends. The workers recreate the folders on the next write,
+so thumbnails recover by themselves; to avoid the wipe altogether, run the
+service as a system user or set `RemoveIPC=no` in `/etc/systemd/logind.conf`.
+
 ### Syslog
 
 ```env
